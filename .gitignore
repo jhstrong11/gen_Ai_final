@@ -6,3 +6,5 @@ data/*.bin
 data/raw/
 results_sweep.log
 .pytest_cache/
+.claude/
+results/logs/

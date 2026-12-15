@@ -3,14 +3,16 @@ Fit the scaling laws to our runs, compare ways of choosing the mixture h,
 and produce every table and figure in the README.
 
 Conditions compared (ways to choose h for a new, larger budget):
-    1. Repetition-aware law (Sedova et al. 2026, L_fix) fitted on small budgets
-    2. Repetition-agnostic law (Shukor et al. 2025 style) fitted the same way
-    3. 4-epoch rule (Muennighoff et al. 2023): largest h with r <= 4
-    4. Balanced 50/50 mixing heuristic
-    5. Target-only training (h = 1, no mixing)
+    1. Overfit-aware law (ours): L_fix + eta * h * ln(r)
+    2. Repetition-aware law (Sedova et al. 2026, L_fix) fitted on small budgets
+    3. Repetition-agnostic law (Shukor et al. 2025 style) fitted the same way
+    4. 4-epoch rule (Muennighoff et al. 2023): largest h with r <= 4
+    5. Balanced 50/50 mixing heuristic
+    6. Target-only training (h = 1, no mixing)
 
-Protocol: for each (model size, target pool) setting, both laws are fitted on
-every run checkpoint with D_total <= FIT_MAX (budgets 0.5M-4M tokens) and asked
+Protocol: for each (model size, target pool) setting, every law is fitted on
+the run checkpoints with D_total <= FIT_MAX (budgets 0.5M-4M tokens) and r >= 1
+(the law's valid regime, paper Sec. 5), and asked
 to choose h at the held-out budget D_EVAL = 8M tokens. Each choice is scored
 on the *measured* loss surface at 8M tokens.
 
@@ -45,9 +47,9 @@ H_OFFSET = 0.005          # x-coordinate log10(h + offset) so h = 0 can be plott
 
 plt.rcParams.update({"figure.dpi": 130, "font.size": 10, "axes.spines.top": False,
                      "axes.spines.right": False})
-COL = {"rep_aware": "#1b7f79", "rep_agnostic": "#d1495b", "four_epoch": "#edae49",
+COL = {"overfit_aware": "#0b4f8a", "rep_aware": "#1b7f79", "rep_agnostic": "#d1495b", "four_epoch": "#edae49",
        "balanced": "#7a6fb0", "target_only": "#555555"}
-LABEL = {"rep_aware": "Repetition-aware law", "rep_agnostic": "Repetition-agnostic law",
+LABEL = {"overfit_aware": "Overfit-aware law (ours)", "rep_aware": "Repetition-aware law", "rep_agnostic": "Repetition-agnostic law",
          "four_epoch": "4-epoch rule", "balanced": "50/50 mix", "target_only": "Target only"}
 
 
@@ -68,18 +70,38 @@ def load_runs() -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # Law fitting (Eq. 5.4: weighted Huber, basin hopping)
 # ---------------------------------------------------------------------------
-NAMES = ["E", "A", "alpha", "r1", "tau", "gamma"]
+# Three laws. Parameters are kept as plain dicts so all three share one fitter.
+#   rep_aware     L = E + A / D_eff^alpha + gamma*h                (Sedova et al. 2026)
+#   rep_agnostic  same, but D_eff = (1-h) D + tau*h*D              (Shukor et al. 2025 style)
+#   overfit_aware rep_aware + eta * h * ln(r)                       (our extension)
+# The extra term lets predicted loss *rise* with training at a fixed h once the
+# target set has been repeated many times; the original law cannot, because
+# D_eff only grows with D (see README, Discussion).
+LAWS = ("rep_aware", "rep_agnostic", "overfit_aware")
+POS = ["E", "A", "alpha", "r1", "tau"]          # fitted in log space
 
 
-def unpack(theta) -> sl.FixedParams:
-    E, A, alpha, r1, tau = np.exp(theta[:5])
-    return sl.FixedParams(E=E, A=A, alpha=alpha, r1=r1, tau=tau, gamma=float(theta[5]))
+def unpack(kind, theta) -> dict:
+    p = {k: float(np.exp(t)) for k, t in zip(POS, theta[:5])}
+    p["gamma"] = float(theta[5])
+    if kind == "overfit_aware":
+        p["eta"] = float(np.exp(theta[6]))
+    return p
 
 
-def law_predict(kind, h, D, Dt, p: sl.FixedParams):
-    if kind == "rep_aware":
-        return sl.loss_fixed(h, D, Dt, p)
-    return sl.baseline_repetition_agnostic(h, D, Dt, p)
+def _fixed(p):
+    return sl.FixedParams(**{k: p[k] for k in ["E", "A", "alpha", "r1", "tau", "gamma"]})
+
+
+def law_predict(kind, h, D, Dt, p: dict):
+    h = np.asarray(h, float)
+    if kind == "rep_agnostic":
+        return sl.baseline_repetition_agnostic(h, D, Dt, _fixed(p))
+    L = sl.loss_fixed(h, D, Dt, _fixed(p))
+    if kind == "overfit_aware":
+        r = h * np.asarray(D, float) / np.asarray(Dt, float)
+        L = L + p["eta"] * h * np.log(np.maximum(r, 1.0))
+    return L
 
 
 def fit_law(kind, h, D, Dt, y, n_restarts=60, seed=0):
@@ -88,23 +110,25 @@ def fit_law(kind, h, D, Dt, y, n_restarts=60, seed=0):
     w = w / w.sum()
 
     def obj(theta):
-        if np.any(np.abs(theta[:5]) > 30):
+        if np.any(np.abs(theta) > 30):
             return 1e6
         with np.errstate(all="ignore"):
-            pred = law_predict(kind, h, D, Dt, unpack(theta))
+            pred = law_predict(kind, h, D, Dt, unpack(kind, theta))
         if not np.all(np.isfinite(pred)):
             return 1e6
         return float(np.sum(w * sl.huber(y - pred, 1e-3)))
 
-    x0 = np.array([np.log(max(y.min() - 0.5, 0.2)), np.log(30.0), np.log(0.25),
-                   np.log(5.0), np.log(3.0), 0.0])
-    res = basinhopping(obj, x0, niter=n_restarts, seed=seed, stepsize=0.7,
+    x0 = [np.log(max(y.min() - 0.5, 0.2)), np.log(30.0), np.log(0.25), np.log(5.0), np.log(3.0), 0.0]
+    if kind == "overfit_aware":
+        x0.append(np.log(0.1))
+    res = basinhopping(obj, np.array(x0), niter=n_restarts, seed=seed, stepsize=0.7,
                        minimizer_kwargs={"method": "L-BFGS-B"})
-    return unpack(res.x), float(res.fun)
+    return unpack(kind, res.x), float(res.fun)
 
 
 def law_h_star(kind, p, D, Dt):
-    hs = np.concatenate([[0.0], np.geomspace(1e-4, 1.0, 3000)])
+    """argmin_h over the law's valid regime r >= 1 (paper Sec. 5 / Eq. 6.1)."""
+    hs = sl.h_grid(D, Dt, 3000)
     with np.errstate(all="ignore"):
         L = law_predict(kind, hs, D, Dt, p)
     i = int(np.nanargmin(L))
@@ -168,11 +192,12 @@ def main():
     for size, dt in settings:
         sub = main_grid[(main_grid["size"] == size) & (main_grid.d_target == dt)]
         surf = Surface(sub)
-        fit = sub[sub.budget <= FIT_MAX]
-        held = sub[sub.budget == D_EVAL]
+        r = sub.h * sub.budget / sub.d_target
+        fit = sub[(sub.budget <= FIT_MAX) & (r >= 1)]          # law is defined for r >= 1 only
+        held = sub[(sub.budget == D_EVAL) & (r >= 1)]
         key = f"{size}_{dt}"
         params, choices = {}, {}
-        for kind in ("rep_aware", "rep_agnostic"):
+        for kind in LAWS:
             p, obj = fit_law(kind, fit.h, fit.budget, fit.d_target, fit.target_loss)
             params[kind] = p
             w_fit = sl.fit_weights(fit.h.values, fit.budget.values, float(dt))
@@ -183,8 +208,8 @@ def main():
             choices[kind] = law_h_star(kind, p, D_EVAL, dt)[0]
             fit_rows.append(dict(setting=key, size=size, d_target=dt, law=kind,
                                  wR2_fit=r2_fit, wR2_heldout_8M=r2_held, MAE_heldout_8M=mae_held,
-                                 **{k: v for k, v in p.to_dict().items()}))
-            summary["fits"][f"{key}_{kind}"] = p.to_dict()
+                                 n_fit_points=len(fit), **p))
+            summary["fits"][f"{key}_{kind}"] = p
         choices["four_epoch"] = float(sl.muennighoff_rule_h(D_EVAL, dt))
         choices["balanced"] = 0.5
         choices["target_only"] = 1.0
@@ -201,14 +226,15 @@ def main():
         for D in surf.D:
             hb, lb = surf.best(D)
             hl = law_h_star("rep_aware", params["rep_aware"], D, dt)[0]
+            ho = law_h_star("overfit_aware", params["overfit_aware"], D, dt)[0]
             emp.append(dict(D=D, h_emp=hb, r_emp=hb * D / dt, loss_emp=lb,
-                            h_law=hl, r_law=hl * D / dt))
+                            h_law=hl, r_law=hl * D / dt, h_ext=ho, r_ext=ho * D / dt))
         summary["settings"].append(dict(setting=key, size=size, d_target=dt, N=int(sub.N.iloc[0]),
                                         h_best_8M=h_best, r_best_8M=h_best * D_EVAL / dt,
                                         loss_best_8M=L_best, optimum_by_budget=emp))
         demo["settings"].append(dict(
             key=key, size=size, N=int(sub.N.iloc[0]), d_target=dt,
-            params={k: v.to_dict() for k, v in params.items()},
+            params=params,
             measured=[dict(h=float(r.h), D=float(r.budget), loss=float(r.target_loss),
                            generic=float(r.generic_loss)) for r in sub.itertuples()],
             h_best_8M=h_best))
@@ -233,7 +259,7 @@ def main():
     make_figures(main_grid, summary, methods, fits, df)
     pd.set_option("display.width", 160)
     print(methods.round(3).to_string(index=False))
-    print(fits[["setting", "law", "wR2_fit", "wR2_heldout_8M", "MAE_heldout_8M", "r1", "tau"]].round(3).to_string(index=False))
+    print(fits[["setting", "law", "n_fit_points", "wR2_fit", "wR2_heldout_8M", "MAE_heldout_8M", "r1", "tau", "gamma"]].round(3).to_string(index=False))
     print("noise", summary["noise"])
 
 
@@ -246,49 +272,56 @@ def make_figures(grid, summary, methods, fits, df):
     budgets = sorted(grid.budget.unique())
     cmap = plt.get_cmap("viridis")
 
-    # 1. Loss vs h at every budget, measured (dots) vs repetition-aware law (lines)
-    fig, axes = plt.subplots(1, len(settings), figsize=(4.2 * len(settings), 3.6), sharey=False)
-    for ax, s in zip(np.atleast_1d(axes), settings):
-        sub = grid[(grid["size"] == s["size"]) & (grid.d_target == s["d_target"])]
-        p = sl.FixedParams(**fitp[f"{s['setting']}_rep_aware"])
-        for i, D in enumerate(budgets):
-            c = cmap(i / max(1, len(budgets) - 1))
-            pts = sub[sub.budget == D].sort_values("h")
-            ax.plot(np.log10(pts.h + H_OFFSET), pts.target_loss, "o", color=c, ms=4,
-                    mfc="white" if D == D_EVAL else c, label=f"{D/1e6:g}M tok")
-            hs = np.concatenate([[0], np.geomspace(1e-3, 1, 300)])
-            ax.plot(np.log10(hs + H_OFFSET), sl.loss_fixed(hs, D, s["d_target"], p), color=c, lw=1.2,
-                    ls="--" if D == D_EVAL else "-")
-        ticks = [0, 0.01, 0.05, 0.2, 0.5, 1]
-        ax.set_xticks(np.log10(np.array(ticks) + H_OFFSET), [f"{t:g}" for t in ticks])
-        ax.set_xlabel("target share h")
-        ax.set_title(f"{s['size']} ({s['N']/1e6:.2f}M params), pool {s['d_target']/1e3:.0f}K")
-    np.atleast_1d(axes)[0].set_ylabel("held-out Python loss (nats/byte)")
-    np.atleast_1d(axes)[-1].legend(fontsize=7, frameon=False, title="budget", title_fontsize=7)
-    fig.suptitle("Measured loss (dots) vs repetition-aware law fit on <=4M tokens (lines; dashed = 8M extrapolation)", fontsize=10)
-    fig.tight_layout()
-    fig.savefig(FIG / "loss_vs_h.png", bbox_inches="tight")
-    plt.close(fig)
+    # 1. Loss vs h at every budget, measured (dots) vs each fitted law (lines)
+    for kind in ("rep_aware", "overfit_aware"):
+        fig, axes = plt.subplots(1, len(settings), figsize=(4.2 * len(settings), 3.6), sharey=False)
+        for ax, s in zip(np.atleast_1d(axes), settings):
+            sub = grid[(grid["size"] == s["size"]) & (grid.d_target == s["d_target"])]
+            p = fitp[f"{s['setting']}_{kind}"]
+            for i, D in enumerate(budgets):
+                c = cmap(i / max(1, len(budgets) - 1))
+                pts = sub[sub.budget == D].sort_values("h")
+                ax.plot(np.log10(pts.h + H_OFFSET), pts.target_loss, "o", color=c, ms=4,
+                        mfc="white" if D == D_EVAL else c, label=f"{D/1e6:g}M tok")
+                hs = sl.h_grid(D, s["d_target"], 300)          # law's valid regime r >= 1
+                ax.plot(np.log10(hs + H_OFFSET), law_predict(kind, hs, D, s["d_target"], p), color=c,
+                        lw=1.2, ls="--" if D == D_EVAL else "-")
+            ticks = [0, 0.01, 0.05, 0.2, 0.5, 1]
+            ax.set_xticks(np.log10(np.array(ticks) + H_OFFSET), [f"{t:g}" for t in ticks])
+            ax.set_xlabel("target share h")
+            ax.set_ylim(min(sub.target_loss) - 0.1, min(max(sub.target_loss) + 0.1, 5.6))
+            ax.set_title(f"{s['size']} ({s['N']/1e6:.2f}M params), pool {s['d_target']/1e3:.0f}K")
+        np.atleast_1d(axes)[0].set_ylabel("held-out Python loss (nats/byte)")
+        np.atleast_1d(axes)[-1].legend(fontsize=7, frameon=False, title="budget", title_fontsize=7)
+        fig.suptitle(f"Measured loss (dots) vs {LABEL[kind].lower()} fitted on <=4M tokens "
+                     "(lines; dashed = 8M-token extrapolation)", fontsize=10)
+        fig.tight_layout()
+        fig.savefig(FIG / f"loss_vs_h_{kind}.png", bbox_inches="tight")
+        plt.close(fig)
 
-    # 2. Optimal repetitions vs budget: measured vs law
-    fig, ax = plt.subplots(figsize=(5.2, 3.6))
-    for j, s in enumerate(settings):
+    # 2. Optimal repetitions vs budget: measured vs laws
+    fig, axes = plt.subplots(1, len(settings), figsize=(3.3 * len(settings), 3.3), sharey=True)
+    for ax, s in zip(np.atleast_1d(axes), settings):
         e = pd.DataFrame(s["optimum_by_budget"])
-        c = plt.get_cmap("tab10")(j)
-        ax.plot(e.D / 1e6, e.r_emp, "o-", color=c, label=f"{s['size']}/{s['d_target']/1e3:.0f}K measured")
-        ax.plot(e.D / 1e6, e.r_law, "x--", color=c, alpha=0.7, label=f"{s['size']}/{s['d_target']/1e3:.0f}K law")
-    ax.axhline(4, color="grey", lw=0.8, ls=":")
-    ax.text(0.52, 4.3, "4-epoch rule", color="grey", fontsize=8)
-    ax.set_xscale("log"); ax.set_yscale("log")
-    ax.set_xlabel("training budget (M tokens)"); ax.set_ylabel("optimal repetitions r*")
-    ax.legend(fontsize=7, frameon=False, ncol=2)
-    ax.set_title("Optimal repetition grows with budget")
+        ax.plot(e.D / 1e6, e.r_emp, "ko-", label="measured best")
+        ax.plot(e.D / 1e6, e.r_law, "x--", color=COL["rep_aware"], label="repetition-aware law")
+        ax.plot(e.D / 1e6, e.r_ext, "+--", color=COL["overfit_aware"], label="overfit-aware law")
+        ax.axhline(4, color="grey", lw=0.8, ls=":")
+        ax.text(0.55, 4.4, "4-epoch rule", color="grey", fontsize=8)
+        ax.set_xscale("log"); ax.set_yscale("log")
+        ax.set_xticks([0.5, 1, 2, 4, 8], ["0.5", "1", "2", "4", "8"])
+        ax.set_xticks([], minor=True)
+        ax.set_xlabel("training budget (M tokens)")
+        ax.set_title(f"{s['size']}, pool {s['d_target']/1e3:.0f}K", fontsize=10)
+    np.atleast_1d(axes)[0].set_ylabel("optimal repetitions r*")
+    np.atleast_1d(axes)[0].legend(fontsize=7, frameon=False)
+    fig.suptitle("Optimal repetition of the scarce data grows with the training budget", fontsize=10)
     fig.tight_layout(); fig.savefig(FIG / "optimal_r_vs_budget.png", bbox_inches="tight"); plt.close(fig)
 
     # 3. Method comparison: wasted compute and excess loss
-    order = ["rep_aware", "rep_agnostic", "four_epoch", "balanced", "target_only"]
+    order = ["overfit_aware", "rep_aware", "rep_agnostic", "four_epoch", "balanced", "target_only"]
     keys = [s["setting"] for s in settings]
-    fig, axes = plt.subplots(1, 2, figsize=(10, 3.6))
+    fig, axes = plt.subplots(1, 2, figsize=(11, 3.8))
     width = 0.8 / len(order)
     for k, m in enumerate(order):
         mm = methods[methods.method == m].set_index("setting").loc[keys]
@@ -298,30 +331,33 @@ def make_figures(grid, summary, methods, fits, df):
     for ax, t in zip(axes, ["compute wasted at 8M tokens (%)", "excess loss vs best h (nats/byte)"]):
         ax.set_xticks(np.arange(len(keys)), [k.replace("_", " / ").replace("00000", "00K").replace("100K", "100K") for k in keys])
         ax.set_title(t, fontsize=10)
-    axes[0].legend(fontsize=7, frameon=False)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="lower center", ncol=6, fontsize=8,
+               frameon=False, bbox_to_anchor=(0.5, -0.06))
     if "noise" in summary and summary["noise"].get("median_std"):
         axes[1].axhline(summary["noise"]["median_std"], color="k", lw=0.8, ls=":")
         axes[1].text(-0.4, summary["noise"]["median_std"] * 1.1, "seed noise (median sd)", fontsize=7)
     fig.tight_layout(); fig.savefig(FIG / "method_comparison.png", bbox_inches="tight"); plt.close(fig)
 
-    # 4. Predicted vs measured (held-out 8M) for both laws
-    fig, axes = plt.subplots(1, 2, figsize=(8, 3.8), sharex=True, sharey=True)
-    for ax, kind in zip(axes, ["rep_aware", "rep_agnostic"]):
+    # 4. Predicted vs measured (fit points and held-out 8M) for each law
+    fig, axes = plt.subplots(1, 3, figsize=(11.5, 3.9), sharex=True, sharey=True)
+    for ax, kind in zip(axes, ["rep_aware", "rep_agnostic", "overfit_aware"]):
         for j, s in enumerate(settings):
             sub = grid[(grid["size"] == s["size"]) & (grid.d_target == s["d_target"])]
-            p = sl.FixedParams(**fitp[f"{s['setting']}_{kind}"])
+            sub = sub[sub.h * sub.budget / sub.d_target >= 1]
+            p = fitp[f"{s['setting']}_{kind}"]
             pred = law_predict(kind, sub.h.values, sub.budget.values, s["d_target"], p)
             held = sub.budget.values == D_EVAL
             c = plt.get_cmap("tab10")(j)
             ax.scatter(sub.target_loss[~held], pred[~held], s=10, color=c, alpha=0.5)
-            ax.scatter(sub.target_loss[held], pred[held], s=26, color=c, marker="*", label=f"{s['size']}/{s['d_target']/1e3:.0f}K")
-        lo, hi = grid.target_loss.min() - 0.05, grid.target_loss.max() + 0.05
+            ax.scatter(sub.target_loss[held], pred[held], s=30, color=c, marker="*", label=f"{s['size']}/{s['d_target']/1e3:.0f}K")
+        lo, hi = 1.4, 5.8
         ax.plot([lo, hi], [lo, hi], "k:", lw=0.8)
-        r2 = fits[fits.law == kind].wR2_heldout_8M.median()
-        ax.set_title(f"{LABEL[kind]}\nmedian held-out wR² = {r2:.2f}", fontsize=10)
+        ax.set_xlim(lo, hi); ax.set_ylim(lo, hi)
+        mae = fits[fits.law == kind].MAE_heldout_8M.median()
+        ax.set_title(f"{LABEL[kind]}\nmedian held-out MAE = {mae:.2f}", fontsize=10)
         ax.set_xlabel("measured loss")
     axes[0].set_ylabel("predicted loss"); axes[0].legend(fontsize=7, frameon=False)
-    fig.text(0.5, -0.02, "dots: fit points (<=4M tokens) · stars: held-out 8M-token checkpoints", ha="center", fontsize=8)
+    fig.text(0.5, -0.02, "dots: fit points (<=4M tokens) · stars: held-out 8M-token checkpoints · only r >= 1", ha="center", fontsize=8)
     fig.tight_layout(); fig.savefig(FIG / "pred_vs_measured.png", bbox_inches="tight"); plt.close(fig)
 
     # 5. Trade-off: English loss rises with h

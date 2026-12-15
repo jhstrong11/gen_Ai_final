@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mixture Planner: fitted on our own training runs</title>
 <style>
-  :root { --ink:#1d2433; --muted:#5b6475; --line:#d9dde5; --teal:#1b7f79; --red:#d1495b; --amber:#c98a1b; --bg:#fafbfc; }
+  :root { --ink:#1d2433; --muted:#5b6475; --line:#d9dde5; --teal:#1b7f79; --red:#d1495b; --amber:#c98a1b; --blue:#0b4f8a; --bg:#fafbfc; }
   * { box-sizing:border-box; }
   body { margin:0; font:15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color:var(--ink); background:var(--bg); }
   main { max-width:1060px; margin:0 auto; padding:28px 20px 60px; }
@@ -63,14 +63,15 @@
 
     <div>
       <div class="stats">
-        <div class="stat"><b id="hstar">–</b><span>law's best h (repetition-aware)</span></div>
-        <div class="stat"><b id="rstar">–</b><span>repetitions of the pool at that h</span></div>
+        <div class="stat"><b id="hstar">–</b><span>paper's law: best h</span></div>
+        <div class="stat"><b id="rstar">–</b><span>our overfit-aware law: best h</span></div>
         <div class="stat"><b id="yours">–</b><span>repetitions at your h</span></div>
       </div>
       <div class="card">
         <svg id="plot" viewBox="0 0 680 380" width="100%"></svg>
         <div class="legend">
           <span><i class="sw" style="background:var(--teal)"></i>repetition-aware law</span>
+          <span><i class="sw" style="background:var(--blue)"></i>overfit-aware law (ours)</span>
           <span><i class="sw" style="background:var(--red)"></i>repetition-agnostic law</span>
           <span><i class="sw" style="background:#1d2433;height:8px;width:8px;border-radius:50%"></i>measured runs</span>
           <span><i class="sw" style="background:var(--amber)"></i>your h</span>
@@ -80,7 +81,7 @@
       <div class="card" style="margin-top:14px">
         <b>Fitted parameters for this setting</b>
         <table id="params"></table>
-        <p class="note">L = E + A / D<sub>eff</sub><sup>α</sup> + γh, with D<sub>eff</sub> = (1−h)D + τ·D<sub>target</sub>(1+ρ(r)) and ρ(r) = r₁(1−e<sup>−(r−1)/r₁</sup>). The repetition-agnostic law replaces the target term by τ·h·D, so every repeat counts as fresh data.</p>
+        <p class="note">L = E + A / D<sub>eff</sub><sup>α</sup> + γh, with D<sub>eff</sub> = (1−h)D + τ·D<sub>target</sub>(1+ρ(r)) and ρ(r) = r₁(1−e<sup>−(r−1)/r₁</sup>). The repetition-agnostic law replaces the target term by τ·h·D, so every repeat counts as fresh data. Our overfit-aware law adds η·h·ln r, which lets loss rise when the pool is repeated too often.</p>
       </div>
     </div>
   </div>
@@ -98,12 +99,18 @@ function lawAware(h, D, Dt, p) {
   const Deff = (1 - h) * D + p.tau * Dt * (1 + rho(r, p.r1));
   return p.E + p.A / Math.pow(Deff, p.alpha) + p.gamma * h;
 }
+function lawExt(h, D, Dt, p) {
+  const r = h * D / Dt;
+  return lawAware(h, D, Dt, p) + p.eta * h * Math.log(Math.max(r, 1));
+}
 function lawAgn(h, D, Dt, p) {
   const Deff = (1 - h) * D + p.tau * h * D;
   return p.E + p.A / Math.pow(Deff, p.alpha) + p.gamma * h;
 }
 const hGrid = [0].concat(Array.from({length: 400}, (_, i) => Math.pow(10, -3 + 3 * i / 399)));
-function argmin(f) { let b = 0, bv = Infinity; for (const h of hGrid) { const v = f(h); if (v < bv) { bv = v; b = h; } } return [b, bv]; }
+// laws are only defined for r >= 1 (paper Sec. 5), so search and draw h >= D_target / D
+function validGrid(D, Dt) { const lo = Math.min(1, Dt / D); return Array.from({length: 400}, (_, i) => lo * Math.pow(1 / lo, i / 399)); }
+function argmin(f, grid) { let b = 0, bv = Infinity; for (const h of grid) { const v = f(h); if (v < bv) { bv = v; b = h; } } return [b, bv]; }
 const sliderToH = v => v == 0 ? 0 : Math.pow(10, -3 + 3 * v / 1000);
 const fmtH = h => h === 0 ? "0%" : (h < 0.1 ? (100 * h).toFixed(1) : (100 * h).toFixed(0)) + "%";
 const fmtD = D => (D / 1e6) + "M tokens";
@@ -118,19 +125,22 @@ function draw() {
   const s = S[+$("setting").value];
   const D = BUDGETS[+$("D").value];
   const h = sliderToH(+$("h").value);
-  const pa = s.params.rep_aware, pg = s.params.rep_agnostic, Dt = s.d_target;
+  const pa = s.params.rep_aware, pg = s.params.rep_agnostic, pe = s.params.overfit_aware, Dt = s.d_target;
+  const grid = validGrid(D, Dt);
   $("Dlab").textContent = fmtD(D) + (D > 8e6 ? " (extrapolated)" : "");
   $("hlab").textContent = fmtH(h);
-  const [hs] = argmin(x => lawAware(x, D, Dt, pa));
+  const [hs] = argmin(x => lawAware(x, D, Dt, pa), grid);
+  const [he] = argmin(x => lawExt(x, D, Dt, pe), grid);
   $("hstar").textContent = fmtH(hs);
-  $("rstar").textContent = (hs * D / Dt).toFixed(1);
+  $("rstar").textContent = fmtH(he);
   $("yours").textContent = (h * D / Dt).toFixed(1);
 
   const meas = s.measured.filter(m => m.D === D);
-  const curveA = hGrid.map(x => [x, lawAware(x, D, Dt, pa)]);
-  const curveG = hGrid.map(x => [x, lawAgn(x, D, Dt, pg)]);
-  const ys = curveA.map(c => c[1]).concat(meas.map(m => m.loss));
-  let y0 = Math.min(...ys) - 0.05, y1 = Math.max(...ys) + 0.05;
+  const curveA = grid.map(x => [x, lawAware(x, D, Dt, pa)]);
+  const curveG = grid.map(x => [x, lawAgn(x, D, Dt, pg)]);
+  const curveE = grid.map(x => [x, lawExt(x, D, Dt, pe)]);
+  const ys = curveA.map(c => c[1]).concat(curveE.map(c => c[1]), meas.map(m => m.loss));
+  let y0 = Math.min(...ys) - 0.05, y1 = Math.min(Math.max(...ys) + 0.05, 5.6);
   const W = 680, H = 380, L = 56, R = 16, T = 14, B = 40;
   const X = x => L + (Math.log10(x + OFF) - Math.log10(OFF)) / (Math.log10(1 + OFF) - Math.log10(OFF)) * (W - L - R);
   const Y = y => T + (y1 - Math.max(y0, Math.min(y1, y))) / (y1 - y0) * (H - T - B);
@@ -145,14 +155,17 @@ function draw() {
   const path = c => "M" + c.map(([x, y]) => `${X(x).toFixed(1)},${Y(y).toFixed(1)}`).join("L");
   g += `<path d="${path(curveG)}" fill="none" stroke="var(--red)" stroke-width="1.6" stroke-dasharray="5 3"/>`;
   g += `<path d="${path(curveA)}" fill="none" stroke="var(--teal)" stroke-width="2.4"/>`;
+  g += `<path d="${path(curveE)}" fill="none" stroke="var(--blue)" stroke-width="2.4"/>`;
+  g += `<circle cx="${X(he)}" cy="${Y(lawExt(he, D, Dt, pe))}" r="6" fill="none" stroke="var(--blue)" stroke-width="2"/>`;
   for (const m of meas) g += `<circle cx="${X(m.h)}" cy="${Y(m.loss)}" r="4.5" fill="#1d2433"/>`;
   g += `<line x1="${X(h)}" x2="${X(h)}" y1="${T}" y2="${H - B}" stroke="var(--amber)" stroke-width="2"/>`;
   g += `<circle cx="${X(hs)}" cy="${Y(lawAware(hs, D, Dt, pa))}" r="6" fill="none" stroke="var(--teal)" stroke-width="2"/>`;
   $("plot").innerHTML = g;
 
-  const rows = ["E", "A", "alpha", "r1", "tau", "gamma"];
-  $("params").innerHTML = "<tr><th>parameter</th><th>repetition-aware</th><th>repetition-agnostic</th></tr>" +
-    rows.map(k => `<tr><td>${k}</td><td>${pa[k].toPrecision(3)}</td><td>${pg[k].toPrecision(3)}</td></tr>`).join("");
+  const rows = ["E", "A", "alpha", "r1", "tau", "gamma", "eta"];
+  const f = (p, k) => (k in p ? p[k].toPrecision(3) : "–");
+  $("params").innerHTML = "<tr><th>parameter</th><th>repetition-aware</th><th>repetition-agnostic</th><th>overfit-aware (ours)</th></tr>" +
+    rows.map(k => `<tr><td>${k}</td><td>${f(pa, k)}</td><td>${f(pg, k)}</td><td>${f(pe, k)}</td></tr>`).join("");
 }
 
 $("check").onclick = () => {
@@ -166,11 +179,13 @@ $("check").onclick = () => {
   for (let i = 0; i < xs.length - 1; i++) if (lx >= xs[i] && lx <= xs[i + 1]) {
     const t = (lx - xs[i]) / (xs[i + 1] - xs[i]); yours = meas[i].loss * (1 - t) + meas[i + 1].loss * t; }
   if (lx > xs[xs.length - 1]) yours = meas[meas.length - 1].loss;
-  const [hl] = argmin(x => lawAware(x, 8e6, s.d_target, s.params.rep_aware));
+  const g8 = validGrid(8e6, s.d_target);
+  const [hl] = argmin(x => lawAware(x, 8e6, s.d_target, s.params.rep_aware), g8);
+  const [hx] = argmin(x => lawExt(x, 8e6, s.d_target, s.params.overfit_aware), g8);
   $("reveal").style.display = "block";
   $("reveal").innerHTML = `Best measured grid point: <b>h = ${fmtH(best.h)}</b> (loss ${best.loss.toFixed(3)}, the pool repeats ${(best.h * 8e6 / s.d_target).toFixed(0)}×).<br>
     Your guess of ${fmtH(h)} measured about ${yours.toFixed(3)} (+${(yours - best.loss).toFixed(3)}).<br>
-    The law, fitted only on runs of ≤ 4M tokens, chose <b>${fmtH(hl)}</b>. The 4-epoch rule would choose ${fmtH(Math.min(1, 4 * s.d_target / 8e6))}.`;
+    Fitted only on runs of ≤ 4M tokens, the paper's law chose <b>${fmtH(hl)}</b> and our overfit-aware law chose <b>${fmtH(hx)}</b>. The 4-epoch rule would choose ${fmtH(Math.min(1, 4 * s.d_target / 8e6))}.`;
 };
 
 ["setting", "D", "h"].forEach(id => $(id).addEventListener("input", draw));
