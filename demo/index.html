@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mixture Planner: fitted on our own training runs</title>
+<style>
+  :root { --ink:#1d2433; --muted:#5b6475; --line:#d9dde5; --teal:#1b7f79; --red:#d1495b; --amber:#c98a1b; --bg:#fafbfc; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color:var(--ink); background:var(--bg); }
+  main { max-width:1060px; margin:0 auto; padding:28px 20px 60px; }
+  h1 { font-size:24px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 22px; }
+  .grid { display:grid; grid-template-columns: 300px 1fr; gap:22px; }
+  @media (max-width: 820px) { .grid { grid-template-columns:1fr; } }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:16px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:12px 0 4px; }
+  select, input[type=range] { width:100%; }
+  select { padding:6px; border:1px solid var(--line); border-radius:6px; font-size:14px; }
+  .val { font-variant-numeric: tabular-nums; font-weight:600; color:var(--ink); }
+  .stats { display:grid; grid-template-columns: repeat(3, 1fr); gap:10px; margin-bottom:12px; }
+  .stat { background:#fff; border:1px solid var(--line); border-radius:10px; padding:10px 12px; }
+  .stat b { display:block; font-size:22px; font-variant-numeric: tabular-nums; }
+  .stat span { font-size:12px; color:var(--muted); }
+  svg text { font-size:11px; fill:var(--muted); }
+  .legend { display:flex; gap:16px; flex-wrap:wrap; font-size:12px; color:var(--muted); margin-top:6px; }
+  .sw { display:inline-block; width:14px; height:3px; vertical-align:middle; margin-right:5px; }
+  button { background:var(--teal); color:#fff; border:0; border-radius:6px; padding:8px 14px; font-size:14px; cursor:pointer; }
+  button.secondary { background:#eef1f5; color:var(--ink); }
+  .quiz { margin-top:18px; }
+  .reveal { margin-top:10px; padding:10px 12px; border-radius:8px; background:#eef7f6; display:none; }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  td, th { padding:5px 8px; border-bottom:1px solid var(--line); text-align:right; }
+  td:first-child, th:first-child { text-align:left; }
+  .note { font-size:12px; color:var(--muted); margin-top:8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Mixture Planner: fitted on our own runs</h1>
+  <p class="sub">How much scarce Python code belongs in each batch of English text? The curves are scaling laws fitted to our CPU-trained GPT models (budgets ≤ 4M tokens). The dots are what we actually measured.</p>
+
+  <div class="grid">
+    <div class="card">
+      <label>Model and target pool (sets which fitted law is used)</label>
+      <select id="setting"></select>
+
+      <label>Training budget D<sub>total</sub>: <span class="val" id="Dlab"></span></label>
+      <input id="D" type="range" min="0" max="6" step="1" value="4">
+
+      <label>Your choice of h: <span class="val" id="hlab"></span></label>
+      <input id="h" type="range" min="0" max="1000" step="1" value="500">
+
+      <div class="note">Budgets of 0.5M–8M tokens have measured runs; 16M and 32M are extrapolations from the law only.</div>
+
+      <div class="quiz">
+        <b>Predict, then check</b>
+        <p class="note" style="margin-top:4px">At 8M tokens, what share of each batch should be Python? Set the slider to your guess, then check it against the measured runs.</p>
+        <button id="check">Check against measured runs</button>
+        <div class="reveal" id="reveal"></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="stats">
+        <div class="stat"><b id="hstar">–</b><span>law's best h (repetition-aware)</span></div>
+        <div class="stat"><b id="rstar">–</b><span>repetitions of the pool at that h</span></div>
+        <div class="stat"><b id="yours">–</b><span>repetitions at your h</span></div>
+      </div>
+      <div class="card">
+        <svg id="plot" viewBox="0 0 680 380" width="100%"></svg>
+        <div class="legend">
+          <span><i class="sw" style="background:var(--teal)"></i>repetition-aware law</span>
+          <span><i class="sw" style="background:var(--red)"></i>repetition-agnostic law</span>
+          <span><i class="sw" style="background:#1d2433;height:8px;width:8px;border-radius:50%"></i>measured runs</span>
+          <span><i class="sw" style="background:var(--amber)"></i>your h</span>
+          <span><i class="sw" style="background:#999"></i>4-epoch rule</span>
+        </div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <b>Fitted parameters for this setting</b>
+        <table id="params"></table>
+        <p class="note">L = E + A / D<sub>eff</sub><sup>α</sup> + γh, with D<sub>eff</sub> = (1−h)D + τ·D<sub>target</sub>(1+ρ(r)) and ρ(r) = r₁(1−e<sup>−(r−1)/r₁</sup>). The repetition-agnostic law replaces the target term by τ·h·D, so every repeat counts as fresh data.</p>
+      </div>
+    </div>
+  </div>
+</main>
+<script src="data.js"></script>
+<script>
+const BUDGETS = [0.5e6, 1e6, 2e6, 4e6, 8e6, 16e6, 32e6];
+const OFF = 0.005;
+const S = window.RESULTS.settings;
+const $ = id => document.getElementById(id);
+
+function rho(r, r1) { return r >= 1 ? r1 * (1 - Math.exp(-(r - 1) / r1)) : r - 1; }
+function lawAware(h, D, Dt, p) {
+  const r = h * D / Dt;
+  const Deff = (1 - h) * D + p.tau * Dt * (1 + rho(r, p.r1));
+  return p.E + p.A / Math.pow(Deff, p.alpha) + p.gamma * h;
+}
+function lawAgn(h, D, Dt, p) {
+  const Deff = (1 - h) * D + p.tau * h * D;
+  return p.E + p.A / Math.pow(Deff, p.alpha) + p.gamma * h;
+}
+const hGrid = [0].concat(Array.from({length: 400}, (_, i) => Math.pow(10, -3 + 3 * i / 399)));
+function argmin(f) { let b = 0, bv = Infinity; for (const h of hGrid) { const v = f(h); if (v < bv) { bv = v; b = h; } } return [b, bv]; }
+const sliderToH = v => v == 0 ? 0 : Math.pow(10, -3 + 3 * v / 1000);
+const fmtH = h => h === 0 ? "0%" : (h < 0.1 ? (100 * h).toFixed(1) : (100 * h).toFixed(0)) + "%";
+const fmtD = D => (D / 1e6) + "M tokens";
+
+S.forEach((s, i) => {
+  const o = document.createElement("option");
+  o.value = i; o.textContent = `${s.size} model (${(s.N / 1e6).toFixed(2)}M params), ${s.d_target / 1e3}K Python tokens`;
+  $("setting").appendChild(o);
+});
+
+function draw() {
+  const s = S[+$("setting").value];
+  const D = BUDGETS[+$("D").value];
+  const h = sliderToH(+$("h").value);
+  const pa = s.params.rep_aware, pg = s.params.rep_agnostic, Dt = s.d_target;
+  $("Dlab").textContent = fmtD(D) + (D > 8e6 ? " (extrapolated)" : "");
+  $("hlab").textContent = fmtH(h);
+  const [hs] = argmin(x => lawAware(x, D, Dt, pa));
+  $("hstar").textContent = fmtH(hs);
+  $("rstar").textContent = (hs * D / Dt).toFixed(1);
+  $("yours").textContent = (h * D / Dt).toFixed(1);
+
+  const meas = s.measured.filter(m => m.D === D);
+  const curveA = hGrid.map(x => [x, lawAware(x, D, Dt, pa)]);
+  const curveG = hGrid.map(x => [x, lawAgn(x, D, Dt, pg)]);
+  const ys = curveA.map(c => c[1]).concat(meas.map(m => m.loss));
+  let y0 = Math.min(...ys) - 0.05, y1 = Math.max(...ys) + 0.05;
+  const W = 680, H = 380, L = 56, R = 16, T = 14, B = 40;
+  const X = x => L + (Math.log10(x + OFF) - Math.log10(OFF)) / (Math.log10(1 + OFF) - Math.log10(OFF)) * (W - L - R);
+  const Y = y => T + (y1 - Math.max(y0, Math.min(y1, y))) / (y1 - y0) * (H - T - B);
+  let g = "";
+  for (const t of [0, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1]) g += `<line x1="${X(t)}" x2="${X(t)}" y1="${T}" y2="${H - B}" stroke="#eef0f4"/><text x="${X(t)}" y="${H - B + 16}" text-anchor="middle">${fmtH(t)}</text>`;
+  const nt = 5;
+  for (let i = 0; i <= nt; i++) { const y = y0 + (y1 - y0) * i / nt; g += `<line x1="${L}" x2="${W - R}" y1="${Y(y)}" y2="${Y(y)}" stroke="#eef0f4"/><text x="${L - 6}" y="${Y(y) + 4}" text-anchor="end">${y.toFixed(2)}</text>`; }
+  g += `<text x="${(W + L) / 2}" y="${H - 6}" text-anchor="middle">share of each batch from the Python pool (h)</text>`;
+  g += `<text transform="translate(14 ${(H - B) / 2}) rotate(-90)" text-anchor="middle">held-out Python loss (nats/byte)</text>`;
+  const four = Math.min(1, 4 * Dt / D);
+  g += `<line x1="${X(four)}" x2="${X(four)}" y1="${T}" y2="${H - B}" stroke="#999" stroke-dasharray="3 3"/>`;
+  const path = c => "M" + c.map(([x, y]) => `${X(x).toFixed(1)},${Y(y).toFixed(1)}`).join("L");
+  g += `<path d="${path(curveG)}" fill="none" stroke="var(--red)" stroke-width="1.6" stroke-dasharray="5 3"/>`;
+  g += `<path d="${path(curveA)}" fill="none" stroke="var(--teal)" stroke-width="2.4"/>`;
+  for (const m of meas) g += `<circle cx="${X(m.h)}" cy="${Y(m.loss)}" r="4.5" fill="#1d2433"/>`;
+  g += `<line x1="${X(h)}" x2="${X(h)}" y1="${T}" y2="${H - B}" stroke="var(--amber)" stroke-width="2"/>`;
+  g += `<circle cx="${X(hs)}" cy="${Y(lawAware(hs, D, Dt, pa))}" r="6" fill="none" stroke="var(--teal)" stroke-width="2"/>`;
+  $("plot").innerHTML = g;
+
+  const rows = ["E", "A", "alpha", "r1", "tau", "gamma"];
+  $("params").innerHTML = "<tr><th>parameter</th><th>repetition-aware</th><th>repetition-agnostic</th></tr>" +
+    rows.map(k => `<tr><td>${k}</td><td>${pa[k].toPrecision(3)}</td><td>${pg[k].toPrecision(3)}</td></tr>`).join("");
+}
+
+$("check").onclick = () => {
+  const s = S[+$("setting").value];
+  $("D").value = 4; draw();
+  const h = sliderToH(+$("h").value);
+  const meas = s.measured.filter(m => m.D === 8e6).sort((a, b) => a.h - b.h);
+  const best = meas.reduce((a, b) => (b.loss < a.loss ? b : a));
+  const xs = meas.map(m => Math.log10(m.h + OFF)), lx = Math.log10(h + OFF);
+  let yours = meas[0].loss;
+  for (let i = 0; i < xs.length - 1; i++) if (lx >= xs[i] && lx <= xs[i + 1]) {
+    const t = (lx - xs[i]) / (xs[i + 1] - xs[i]); yours = meas[i].loss * (1 - t) + meas[i + 1].loss * t; }
+  if (lx > xs[xs.length - 1]) yours = meas[meas.length - 1].loss;
+  const [hl] = argmin(x => lawAware(x, 8e6, s.d_target, s.params.rep_aware));
+  $("reveal").style.display = "block";
+  $("reveal").innerHTML = `Best measured grid point: <b>h = ${fmtH(best.h)}</b> (loss ${best.loss.toFixed(3)}, the pool repeats ${(best.h * 8e6 / s.d_target).toFixed(0)}×).<br>
+    Your guess of ${fmtH(h)} measured about ${yours.toFixed(3)} (+${(yours - best.loss).toFixed(3)}).<br>
+    The law, fitted only on runs of ≤ 4M tokens, chose <b>${fmtH(hl)}</b>. The 4-epoch rule would choose ${fmtH(Math.min(1, 4 * s.d_target / 8e6))}.`;
+};
+
+["setting", "D", "h"].forEach(id => $(id).addEventListener("input", draw));
+draw();
+</script>
+</body>
+</html>
