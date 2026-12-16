@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| 🎥 **Video presentation** | _ADD ZOOM LINK HERE_ |
+| 🎥 **Video presentation** | [Watch the recording (12 min)](https://github.com/jhstrong11/gen_Ai_final/blob/main/video_presentation.mp4) · file: [`video_presentation.mp4`](video_presentation.mp4) |
 | 🧪 **Interactive demo** | [`demo/index.html`](demo/index.html) (open in any browser, works offline) |
 | 📊 **All results** | [`results/`](results/) (raw checkpoints, fits, method comparison) |
 | 📄 **Paper we build on** | Sedova, Seto, Schluter & Ablin (2026), *Scaling Laws for Mixture Pretraining Under Data Constraints*, arXiv:2605.12715 |
@@ -268,6 +268,8 @@ results/*.csv|json    fits, method comparison, seed noise, summary
 figures/              every figure in this README
 demo/                 interactive Mixture Planner fitted on our runs
 docs/video_outline.md outline for the recorded presentation
+docs/video_script.pdf full spoken script for the video
+video_presentation.mp4 the recorded Zoom presentation
 ```
 
 ## Team contributions
