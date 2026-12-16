@@ -281,7 +281,8 @@ video_presentation.mp4 the recorded Zoom presentation
 | Scaling-law implementation and fitting (carried over from our presentation) | Jackson & Michael | `src/scaling_law.py` |
 | Baselines, evaluation metrics, method comparison, figures | Michael | `src/analyze.py`, `figures/`, `results/` |
 | Interactive demo | Michael | `demo/` |
-| Write-up and video | both | `README.md`, `docs/video_outline.md` |
+| Write-up | Michael | `README.md` |
+| Video presentation | Jackson & Michael | `video_presentation.mp4`, `docs/video_outline.md`, `docs/video_script.pdf` |
 
 Development was assisted by Claude (Anthropic), an AI coding assistant. All experimental design choices, results and interpretations were reviewed by the team.
 
