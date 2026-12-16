@@ -274,8 +274,6 @@ video_presentation.mp4 the recorded Zoom presentation
 
 ## Team contributions
 
-> _Jackson and Michael: edit this table so it states exactly who did what before submitting._
-
 | Area | Owner | Files |
 |---|---|---|
 | Data pipeline (English + Python sources, byte tokenisation, held-out file split) | Jackson | `src/prepare_data.py` |
